@@ -552,6 +552,8 @@ typedef enum {
     SigilLetterboxFrameWindow *_controlsWindow;
     SigilLetterboxControlsView *_controlsView;
     SigilLetterboxFrameWindow *_gripWindows[4];
+    BOOL _gripActive[4];
+    BOOL _visible;
     uint32_t _displayId;
     double _dispOriginX;
     double _dispOriginY;
@@ -761,21 +763,48 @@ typedef enum {
     CGRect winLocal = lb_overlay_window_rect(_region, _dispW, _dispH, &localRegion);
     double wx = _dispOriginX + winLocal.origin.x;
     double wy = _dispOriginY + winLocal.origin.y;
-    double ww = fmax(2.0 * SIGIL_LB_BORDER, winLocal.size.width);
-    double wh = fmax(2.0 * SIGIL_LB_BORDER, winLocal.size.height);
-    double b = SIGIL_LB_BORDER;
-    double sideH = fmax(1.0, wh - 2.0 * b);
+    double ww = winLocal.size.width;
+    double wh = winLocal.size.height;
+    double visW = fmax(1.0, ww);
+    double visH = fmax(1.0, wh);
 
-    [_visualWindow setFrame:lb_cg_rect_to_appkit(wx, wy, ww, wh) display:YES];
-    [_gripWindows[SigilLbStripTop] setFrame:lb_cg_rect_to_appkit(wx, wy, ww, b) display:NO];
-    [_gripWindows[SigilLbStripBottom] setFrame:lb_cg_rect_to_appkit(wx, wy + wh - b, ww, b) display:NO];
-    [_gripWindows[SigilLbStripLeft] setFrame:lb_cg_rect_to_appkit(wx, wy + b, b, sideH) display:NO];
-    [_gripWindows[SigilLbStripRight] setFrame:lb_cg_rect_to_appkit(wx + ww - b, wy + b, b, sideH) display:NO];
+    // Place grip strips strictly in the outer margin outside localRegion so
+    // clicks inside the selected region always pass through even on display edges.
+    double topH = fmax(0.0, localRegion.origin.y);
+    double leftW = fmax(0.0, localRegion.origin.x);
+    double bottomH = fmax(0.0, wh - (localRegion.origin.y + localRegion.size.height));
+    double rightW = fmax(0.0, ww - (localRegion.origin.x + localRegion.size.width));
+    double sideH = fmax(0.0, wh - topH - bottomH);
+
+    [_visualWindow setFrame:lb_cg_rect_to_appkit(wx, wy, visW, visH) display:YES];
+
+    CGRect strips[4] = {
+        CGRectMake(wx, wy, ww, topH),
+        CGRectMake(wx, wy + wh - bottomH, ww, bottomH),
+        CGRectMake(wx, wy + topH, leftW, sideH),
+        CGRectMake(wx + ww - rightW, wy + topH, rightW, sideH),
+    };
+    for (int i = 0; i < 4; i++) {
+        BOOL active = (strips[i].size.width >= 0.5 && strips[i].size.height >= 0.5);
+        _gripActive[i] = active;
+        if (active) {
+            [_gripWindows[i] setFrame:lb_cg_rect_to_appkit(strips[i].origin.x,
+                                                           strips[i].origin.y,
+                                                           strips[i].size.width,
+                                                           strips[i].size.height)
+                              display:NO];
+            if (_visible) {
+                [_gripWindows[i] orderFrontRegardless];
+            }
+        } else {
+            [_gripWindows[i] orderOut:nil];
+        }
+    }
 
     NSSize pillSize = [_controlsView configureWithRegion:_region scale:_dispScale sharing:_sharing];
     double pillX = wx + fmax(localRegion.origin.x, SIGIL_LB_BORDER) + 8.0;
     double pillY = wy + fmax(localRegion.origin.y, SIGIL_LB_BORDER) + 8.0;
-    double maxPillX = wx + ww - SIGIL_LB_BORDER - pillSize.width - 4.0;
+    double maxPillX = wx + visW - SIGIL_LB_BORDER - pillSize.width - 4.0;
     if (pillX > maxPillX) pillX = fmax(wx + SIGIL_LB_BORDER + 2.0, maxPillX);
     [_controlsWindow setFrame:lb_cg_rect_to_appkit(pillX, pillY, pillSize.width, pillSize.height) display:YES];
 }
@@ -801,14 +830,20 @@ typedef enum {
 }
 
 - (void)show {
+    _visible = YES;
     [_visualWindow orderFrontRegardless];
     for (int i = 0; i < 4; i++) {
-        [_gripWindows[i] orderFrontRegardless];
+        if (_gripActive[i]) {
+            [_gripWindows[i] orderFrontRegardless];
+        } else {
+            [_gripWindows[i] orderOut:nil];
+        }
     }
     [_controlsWindow orderFrontRegardless];
 }
 
 - (void)hide {
+    _visible = NO;
     [_visualWindow orderOut:nil];
     [_controlsWindow orderOut:nil];
     for (int i = 0; i < 4; i++) {
@@ -817,6 +852,7 @@ typedef enum {
 }
 
 - (void)closeAll {
+    _visible = NO;
     if (_visualWindow) {
         [_visualWindow orderOut:nil];
         [_visualWindow close];
@@ -1145,6 +1181,9 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     CGRect _region;
     id<NSObject> _activity;
     os_unfair_lock _routeLock;
+    uint64_t _generation;
+    uint64_t _activeSession;
+    SCStream *_activeStream;
     id<SigilLetterboxSink> _sink;
     int _startPhase; // 0 starting, 1 started, 2 failed
     NSString *_heldError;
@@ -1201,6 +1240,11 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     if (_stream) {
         SCStream *old = _stream;
         _stream = nil;
+        os_unfair_lock_lock(&_routeLock);
+        if (_activeStream == old) {
+            _activeStream = nil;
+        }
+        os_unfair_lock_unlock(&_routeLock);
         dispatch_semaphore_t sem = dispatch_semaphore_create(0);
         [old stopCaptureWithCompletionHandler:^(NSError * _Nullable error) {
             (void)error;
@@ -1220,6 +1264,12 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
                scale:(double)scale
                 sink:(id<SigilLetterboxSink>)sink {
     os_unfair_lock_lock(&_routeLock);
+    _generation += 1u;
+    uint64_t gen = _generation;
+    _activeSession = session;
+    _activeStream = nil;
+    _startPhase = 0;
+    _heldError = nil;
     id<SigilLetterboxSink> oldSink = _sink;
     _sink = sink;
     os_unfair_lock_unlock(&_routeLock);
@@ -1231,15 +1281,18 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
 
     dispatch_async(_controlQueue, ^{
         [self stopStreamOnControlQueue];
+
+        os_unfair_lock_lock(&self->_routeLock);
+        BOOL stale = (self->_generation != gen);
+        os_unfair_lock_unlock(&self->_routeLock);
+        if (stale) {
+            return;
+        }
+
         self->_session = session;
         self->_displayId = displayId;
         self->_region = region;
         self->_scale = scale > 0.0 ? scale : 1.0;
-
-        os_unfair_lock_lock(&self->_routeLock);
-        self->_startPhase = 0;
-        self->_heldError = nil;
-        os_unfair_lock_unlock(&self->_routeLock);
 
         self->_activity = [[NSProcessInfo processInfo]
             beginActivityWithOptions:(NSActivityUserInitiatedAllowingIdleSystemSleep | NSActivityLatencyCritical)
@@ -1256,11 +1309,11 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
             dispatch_semaphore_signal(contentSem);
         }];
         if (dispatch_semaphore_wait(contentSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC))) != 0) {
-            [self reportStartFailure:session message:@"Timed out waiting for display list"];
+            [self reportStartFailure:session generation:gen message:@"Timed out waiting for display list"];
             return;
         }
         if (!content || contentErr) {
-            [self reportStartFailure:session message:(contentErr.localizedDescription ?: @"Could not query displays")];
+            [self reportStartFailure:session generation:gen message:(contentErr.localizedDescription ?: @"Could not query displays")];
             return;
         }
 
@@ -1272,7 +1325,7 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
             }
         }
         if (!target) {
-            [self reportStartFailure:session message:@"The selected display is no longer available"];
+            [self reportStartFailure:session generation:gen message:@"The selected display is no longer available"];
             return;
         }
 
@@ -1292,9 +1345,18 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
         SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:cfg delegate:self];
         NSError *addErr = nil;
         if (![stream addStreamOutput:self type:SCStreamOutputTypeScreen sampleHandlerQueue:self->_videoQueue error:&addErr]) {
-            [self reportStartFailure:session message:(addErr.localizedDescription ?: @"Could not attach capture output")];
+            [self reportStartFailure:session generation:gen message:(addErr.localizedDescription ?: @"Could not attach capture output")];
             return;
         }
+
+        os_unfair_lock_lock(&self->_routeLock);
+        if (self->_generation != gen) {
+            os_unfair_lock_unlock(&self->_routeLock);
+            [self stopStreamOnControlQueue];
+            return;
+        }
+        self->_activeStream = stream;
+        os_unfair_lock_unlock(&self->_routeLock);
 
         dispatch_semaphore_t startSem = dispatch_semaphore_create(0);
         __block NSError *startErr = nil;
@@ -1303,26 +1365,27 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
             dispatch_semaphore_signal(startSem);
         }];
         if (dispatch_semaphore_wait(startSem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC))) != 0) {
-            [self reportStartFailure:session message:@"Timed out starting screen capture"];
+            [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
+            [self reportStartFailure:session generation:gen message:@"Timed out starting screen capture"];
             return;
         }
         if (startErr) {
-            [self reportStartFailure:session message:(startErr.localizedDescription ?: @"Screen capture could not start")];
+            [self reportStartFailure:session generation:gen message:(startErr.localizedDescription ?: @"Screen capture could not start")];
             return;
         }
 
-        // Check if session was superseded while starting.
-        if (self->_session != session) {
+        os_unfair_lock_lock(&self->_routeLock);
+        if (self->_generation != gen || self->_activeStream != stream) {
+            os_unfair_lock_unlock(&self->_routeLock);
             [stream stopCaptureWithCompletionHandler:^(NSError * _Nullable e) { (void)e; }];
             return;
         }
-        self->_stream = stream;
-        os_unfair_lock_lock(&self->_routeLock);
         NSString *held = self->_heldError;
         self->_heldError = nil;
         self->_startPhase = 1;
         os_unfair_lock_unlock(&self->_routeLock);
 
+        self->_stream = stream;
         lb_enqueue_dict(@{@"kind": @"capture_started", @"session": @(session)}, false);
         if (held) {
             lb_enqueue_dict(@{@"kind": @"capture_failed", @"session": @(session), @"at_start": @NO, @"error": held}, false);
@@ -1330,12 +1393,20 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     });
 }
 
-- (void)reportStartFailure:(uint64_t)session message:(NSString *)message {
+- (void)reportStartFailure:(uint64_t)session generation:(uint64_t)gen message:(NSString *)message {
+    BOOL active = NO;
     os_unfair_lock_lock(&_routeLock);
-    _startPhase = 2;
-    _heldError = nil;
+    if (_generation == gen) {
+        active = YES;
+        _activeStream = nil;
+        _startPhase = 2;
+        _heldError = nil;
+    }
     os_unfair_lock_unlock(&_routeLock);
     [self stopStreamOnControlQueue];
+    if (!active) {
+        return;
+    }
     lb_enqueue_dict(@{
         @"kind": @"capture_failed",
         @"session": @(session),
@@ -1349,7 +1420,7 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
                region:(CGRect)region
                 scale:(double)scale {
     os_unfair_lock_lock(&_routeLock);
-    id<SigilLetterboxSink> sink = _sink;
+    id<SigilLetterboxSink> sink = (_activeSession == session) ? _sink : nil;
     os_unfair_lock_unlock(&_routeLock);
     if (sink) {
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -1361,15 +1432,22 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
         double s = scale > 0.0 ? scale : 1.0;
         if (self->_displayId != displayId || fabs(self->_scale - s) > 0.01) {
             os_unfair_lock_lock(&self->_routeLock);
-            id<SigilLetterboxSink> currentSink = self->_sink;
+            id<SigilLetterboxSink> currentSink = (self->_activeSession == session) ? self->_sink : nil;
             os_unfair_lock_unlock(&self->_routeLock);
-            [self startSession:session displayId:displayId region:region scale:s sink:currentSink];
+            if (currentSink) {
+                [self startSession:session displayId:displayId region:region scale:s sink:currentSink];
+            }
             return;
         }
         self->_region = region;
+        SCStream *activeStream = self->_stream;
         SCStreamConfiguration *cfg = [self configForRegion:region scale:self->_scale];
-        [self->_stream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) {
-            if (err) {
+        [activeStream updateConfiguration:cfg completionHandler:^(NSError * _Nullable err) {
+            if (!err) return;
+            os_unfair_lock_lock(&self->_routeLock);
+            BOOL stillActive = (self->_activeStream == activeStream && self->_activeSession == session);
+            os_unfair_lock_unlock(&self->_routeLock);
+            if (stillActive) {
                 lb_enqueue_dict(@{
                     @"kind": @"capture_failed",
                     @"session": @(session),
@@ -1383,6 +1461,9 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
 
 - (void)stop {
     os_unfair_lock_lock(&_routeLock);
+    _generation += 1u;
+    _activeSession = 0u;
+    _activeStream = nil;
     id<SigilLetterboxSink> oldSink = _sink;
     _sink = nil;
     _startPhase = 2;
@@ -1404,8 +1485,7 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sampleBuffer ofType:(SCStreamOutputType)type {
-    (void)stream;
-    if (type != SCStreamOutputTypeScreen || !sampleBuffer) return;
+    if (type != SCStreamOutputTypeScreen || !sampleBuffer || !stream) return;
     CFArrayRef attachments = CMSampleBufferGetSampleAttachmentsArray(sampleBuffer, false);
     if (attachments && CFArrayGetCount(attachments) > 0) {
         CFDictionaryRef first = (CFDictionaryRef)CFArrayGetValueAtIndex(attachments, 0);
@@ -1422,7 +1502,7 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
     CVImageBufferRef img = CMSampleBufferGetImageBuffer(sampleBuffer);
     if (!img) return;
     os_unfair_lock_lock(&_routeLock);
-    id<SigilLetterboxSink> sink = _sink;
+    id<SigilLetterboxSink> sink = (stream == _activeStream) ? _sink : nil;
     os_unfair_lock_unlock(&_routeLock);
     if (sink) {
         [sink deliverPixelBuffer:(CVPixelBufferRef)img];
@@ -1430,15 +1510,18 @@ static void lb_fit_within(double w, double h, double maxW, double maxH, double *
 }
 
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
-    (void)stream;
+    if (!stream) return;
     NSString *msg = error.localizedDescription ?: @"Screen capture stopped";
-    uint64_t sid = _session;
+    uint64_t sid = 0u;
     BOOL emitNow = NO;
     os_unfair_lock_lock(&_routeLock);
-    if (_startPhase == 0) {
-        if (!_heldError) _heldError = msg;
-    } else if (_startPhase == 1) {
-        emitNow = YES;
+    if (stream == _activeStream) {
+        sid = _activeSession;
+        if (_startPhase == 0) {
+            if (!_heldError) _heldError = msg;
+        } else if (_startPhase == 1) {
+            emitNow = YES;
+        }
     }
     os_unfair_lock_unlock(&_routeLock);
     if (emitNow && sid > 0u) {
