@@ -151,7 +151,11 @@ fragment float4 fs_main(RuneShaderIn in [[stage_in]], constant RuneShaderUniform
                 const auto top = wasted_letters((p - float2(0.42f, 0.84f)));
                 const auto glint = (smoothstep((-aa), aa, top) * (0.34f + (tooth * 0.3f)));
                 auto ink = mix(float3(1.0f, 0.127f, 0.185f), float3(0.75f, 0.012f, 0.097f), smoothstep(0.0f, 106.0f, p.y));
-                ink *= ((0.94f + (tooth * 0.085f)) - (0.65f * wear));
+                // Shade the bevel from the directional change in the letter distance.
+                const auto slope = clamp((top - d) / 0.94f, -1.0f, 1.0f);
+                const auto bevel = 1.0f - smoothstep(0.0f, 2.4f, abs(edge));
+                ink *= (0.94f + tooth * 0.085f - 0.65f * wear) * (1.0f + 0.39f * slope * bevel);
+                ink += float3(0.10f, 0.22f, 0.16f) * bevel * max(slope, 0.0f);
                 ink += (float3(0.14f, 0.13f, 0.07f) * hit);
                 ink = mix(ink, float3(1.0f, 0.64f, 0.47f), glint);
                 film = wasted_over(film, ink, (reveal * (1.0f - smoothstep((-aa), aa, edge))));

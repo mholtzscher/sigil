@@ -120,8 +120,12 @@ fn eval_piece(id: u32, sx: f32, ox: f32, a: i32, b: i32, t: f32, q: vec2<f32>, a
                     let base = mix(pigment, vec3<f32>(1.0, 0.94, 0.88), 0.04 + 0.22 * h3 * h3);
                     let fill = vec3<f32>(0.54, 0.56, 0.66) - vec3<f32>(0.16 * foil);
                     let body = base * (fill + vec3<f32>(0.54, 0.51, 0.43) * diffuse);
+                    // The foil catches a second, cool strip light as it turns away from the key.
+                    let reflected = 2.0 * normal.z * normal.xy;
+                    let band = reflected.x * sr + reflected.y * cr - 0.62;
+                    let kicker = exp(-90.0 * band * band) * foil;
                     let shine = mix(0.12, 0.84, foil) * streak + foil * (0.29 * sheen + 0.19 * rim);
-                    let col = body + mix(base, vec3<f32>(1.0, 0.986, 0.95), 0.68) * shine;
+                    let col = body + mix(base, vec3<f32>(1.0, 0.986, 0.95), 0.68) * shine + vec3<f32>(0.41, 0.56, 0.74) * kicker;
                     result = vec4<f32>(min(col, vec3<f32>(1.0)), cov);
                 }
             }
@@ -232,10 +236,8 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
             let q = vec2<f32>(uv.x * aspect, uv.y);
             let c0 = eval_cannon(0u, t, q, aspect, aa);
             let c1 = eval_cannon(1u, t, q, aspect, aa);
-            let m0 = vec4<f32>(c0.rgb * fade, c0.a * fade);
-            let m1 = vec4<f32>(c1.rgb * fade, c1.a * fade);
-            let w = m1.a * (1.0 - m0.a);
-            let over = vec4<f32>(m0.rgb + m1.rgb * w, m0.a + w);
+            // Both cannons already carry premultiplied coverage. Fade the composite once.
+            let over = (c0 + c1 * (1.0 - c0.a)) * fade;
             if (over.a > 0.001) {
                 let straight = clamp(over.rgb / over.a, vec3<f32>(0.0), vec3<f32>(1.0));
                 out_col = rune_from_srgb(vec4<f32>(straight, over.a));

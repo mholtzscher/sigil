@@ -92,8 +92,16 @@ fn snow_layer(
     let bud = length(q - vec2<f32>(r.y - 0.5, 0.55)) - 0.32;
     let cluster = min(min(core, tip), min(tail, bud));
     let softness = clamp(blur + 0.22 * (grain.x - 0.5), 0.0, 1.0);
-    let edge = mix(cluster, length(d) - 0.71, softness);
-    let width = 0.19 + 0.89 * softness;
+    // Fold into a sixty-degree sector around the closest crystal arm.
+    let a = abs(q);
+    let arm = max(a.x, dot(a, vec2<f32>(0.5, 0.8660254)));
+    let side = min(a.y, abs(0.8660254 * a.x - 0.5 * a.y));
+    let stem = max(side - 0.105, arm - 1.07);
+    let twig = max(abs(arm - 0.43 - side * 0.73) - 0.093, side - 0.30);
+    let crystal = min(min(stem, twig), length(q) - 0.31);
+    let resolved = smoothstep(0.48, 0.84, grain.z) * (1.0 - smoothstep(0.24, 0.48, blur));
+    let edge = mix(mix(cluster, crystal, resolved), length(d) - 0.71, softness);
+    let width = 0.19 + 0.89 * softness - 0.10 * resolved;
     let coverage = 1.0 - smoothstep(-width, width, edge);
     let glint = smoothstep(0.93, 1.0, sin(phase * 1.73 + spin));
     let light = 0.51 + 0.25 * r.z + 0.22 * face + 0.32 * glint;

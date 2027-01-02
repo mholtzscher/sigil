@@ -20,9 +20,9 @@ fn falloff(x: f32) -> f32 {
 
 fn plasma(d: f32, w: f32, heat: f32) -> f32 {
     let x = d / w;
-    return falloff(x) * (0.86 + 0.60 * heat)
-        + falloff(x / (2.4 + 1.8 * heat)) * 0.38 * heat
-        + falloff(x * 0.074) * 0.105 * heat;
+    return falloff(x * 1.36) * (1.10 + 0.72 * heat)
+        + falloff(x / (2.4 + 1.8 * heat)) * 0.31 * heat
+        + falloff(x * 0.074) * 0.085 * heat;
 }
 
 // Angular cells keep the cost independent of the number of flying embers.

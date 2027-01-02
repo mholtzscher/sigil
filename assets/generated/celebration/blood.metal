@@ -129,7 +129,10 @@ float4 blood_light(float4 film) {
     const auto key = (exp((((-strip) * strip) * 103.0f)) * (1.0f - smoothstep(0.1f, 0.66f, ny)));
     const auto soft = exp((((-strip) * strip) * 12.0f));
     const auto lip = exp(((-abs(((ny - 0.79f) + ((nx * nx) * 0.55f)))) * 22.0f));
-    const auto spec = ((((key * 0.83f) + (soft * 0.18f)) + (lip * 0.28f)) * film.w);
+    // A narrow cool reflection on the opposite wall follows the liquid normal.
+    const auto rim_axis = nx - 0.79f + 0.24f * ny;
+    const auto rim_light = exp(-rim_axis * rim_axis * 185.0f) * smoothstep(0.18f, 0.83f, depth);
+    const auto spec = min(1.0f, (key * 0.83f + soft * 0.18f + lip * 0.28f + rim_light * 0.43f) * film.w);
     const auto col = mix((red + (float3(0.3f, 0.019f, 0.016f) * bounce)), float3(1.0f, 0.89f, 0.84f), spec);
     return float4((col * alpha), alpha);
 }

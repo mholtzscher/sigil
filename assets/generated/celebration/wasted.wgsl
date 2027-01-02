@@ -180,7 +180,11 @@ fn fs_main(in: RuneShaderIn) -> @location(0) vec4<f32> {
                 let glint = smoothstep(-aa, aa, top) * (0.34 + tooth * 0.30);
                 var ink = mix(vec3<f32>(1.0, 0.127, 0.185), vec3<f32>(0.75, 0.012, 0.097),
                     smoothstep(0.0, 106.0, p.y));
-                ink *= 0.94 + tooth * 0.085 - 0.65 * wear;
+                // Shade the bevel from the directional change in the letter distance.
+                let slope = clamp((top - d) / 0.94, -1.0, 1.0);
+                let bevel = 1.0 - smoothstep(0.0, 2.4, abs(edge));
+                ink *= (0.94 + tooth * 0.085 - 0.65 * wear) * (1.0 + 0.39 * slope * bevel);
+                ink += vec3<f32>(0.10, 0.22, 0.16) * bevel * max(slope, 0.0);
                 ink += vec3<f32>(0.14, 0.13, 0.07) * hit;
                 ink = mix(ink, vec3<f32>(1.0, 0.64, 0.47), glint);
                 film = wasted_over(film, ink, reveal * (1.0 - smoothstep(-aa, aa, edge)));

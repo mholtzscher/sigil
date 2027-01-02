@@ -61,8 +61,16 @@ float snow_layer(float2 pos, float t, float cells, float speed, float seed, floa
     const auto bud = (length((q - float2((r.y - 0.5f), 0.55f))) - 0.32f);
     const auto cluster = min(min(core, tip), min(tail, bud));
     const auto softness = clamp((blur + (0.22f * (grain.x - 0.5f))), 0.0f, 1.0f);
-    const auto edge = mix(cluster, (length(d) - 0.71f), softness);
-    const auto width = (0.19f + (0.89f * softness));
+    // Fold into a sixty-degree sector around the closest crystal arm.
+    const auto a = abs(q);
+    const auto arm = max(a.x, dot(a, float2(0.5f, 0.8660254f)));
+    const auto side = min(a.y, abs(0.8660254f * a.x - 0.5f * a.y));
+    const auto stem = max(side - 0.105f, arm - 1.07f);
+    const auto twig = max(abs(arm - 0.43f - side * 0.73f) - 0.093f, side - 0.30f);
+    const auto crystal = min(min(stem, twig), length(q) - 0.31f);
+    const auto resolved = smoothstep(0.48f, 0.84f, grain.z) * (1.0f - smoothstep(0.24f, 0.48f, blur));
+    const auto edge = mix(mix(cluster, crystal, resolved), length(d) - 0.71f, softness);
+    const auto width = 0.19f + 0.89f * softness - 0.10f * resolved;
     const auto coverage = (1.0f - smoothstep((-width), width, edge));
     const auto glint = smoothstep(0.93f, 1.0f, sin(((phase * 1.73f) + spin)));
     const auto light = (((0.51f + (0.25f * r.z)) + (0.22f * face)) + (0.32f * glint));
