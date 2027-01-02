@@ -1,5 +1,13 @@
 namespace sigil
 
+priv enum CaptureTarget {
+    Launcher
+    Settings
+    Reminder
+    Toast
+    Celebration(runtime.Celebration, Vec<u8>)
+}
+
 priv fn capture(args: [str]) -> u8 needs { ui.WindowHost, sigil_host.Desktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock, sigil_host.CelebrationNative } {
     match runtime.parse_args(args) {
         .Bad(msg) => {
@@ -19,80 +27,31 @@ priv fn capture(args: [str]) -> u8 needs { ui.WindowHost, sigil_host.Desktop, st
             }
             0u8
         }
-        .Snap(scene_name, path, w_pt, h_pt) => {
-            let state: runtime.Panel = runtime.fixture_panel(scene_name)
+        .Snap(scene_name, path, w_pt, h_pt, theme, icon_set) => {
+            let .Some(spec) = runtime.launcher_scene(scene_name) else {
+                std.sys.Stdio.eprintln("sigil fixture: unknown scene: ${scene_name}")
+                return 2u8
+            }
+            let state: runtime.Panel = runtime.fixture_panel_with_appearance(scene_name, theme, icon_set)
             if !runtime.prepare_fixture(mut state, scene_name) { return 2u8 }
-            if runtime.reminder_fixture_scene(scene_name) {
-                return capture_reminder_fixture(mut state, w_pt, h_pt, path)
-            }
-            if runtime.toast_fixture_scene(scene_name) {
-                return capture_toast_fixture(mut state, w_pt, h_pt, path)
-            }
-            if runtime.celebration_fixture_scene(scene_name) {
-                return capture_celebration_fixture(mut state, scene_name, w_pt, h_pt, path)
-            }
-            let w: f32 = w_pt.to_f32()
-            let h: f32 = h_pt.to_f32()
-            let sh: ui.Window = ui.Window.open(w, h, "Sigil fixture", .Dark, .Headless {})
-            if !sh.is_open() {
-                std.sys.Stdio.eprintln("sigil fixture: cannot open headless window")
-                return 1u8
-            }
-            defer sh.close()
-            match runtime.asset_root() {
-                .Some(root) => {
-                    let _old: runtime.SymbolCache = std.mem.replace(mut state.symbols, runtime.SymbolCache.new(root))
-                    let set: runtime.ThemeId = state.appearance().icons()
-                    let _n: u64 = state.symbols.load_set(mut sh, set)
-                }
-                .None => {}
-            }
-            match runtime.fixture_seed_previews(mut state, mut sh, w, h, scene_name, runtime.asset_root()) {
-                .Ok(_) => {}
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln("sigil fixture: $msg")
-                    return 2u8
-                }
-            }
-            let _prepped: u64 = state.prepare_previews_sync(mut sh, h)
-            let seed_favicon: bool = scene_name == "icons" || scene_name == "clipboard-text" || scene_name == "clipboard-text-streamer"
-            if seed_favicon {
-                match runtime.icons_fixture_seed_favicon(mut state, mut sh, runtime.asset_root()) {
-                    .Ok(_) => {}
-                    .Err(msg) => {
-                        std.sys.Stdio.eprintln("sigil fixture: $msg")
+            let target: CaptureTarget = match spec.window {
+                .Launcher => .Launcher
+                .Reminder => .Reminder
+                .Toast => .Toast
+                .Celebration(kind) => {
+                    let effect: runtime.Celebration = runtime.Celebration.new(kind, 0u64)
+                    let .Some(root) = runtime.asset_root() else {
+                        std.sys.Stdio.eprintln("sigil fixture: celebration scene needs an asset root")
                         return 2u8
                     }
+                    let .Some(source) = runtime.celebration_source(root, effect) else {
+                        std.sys.Stdio.eprintln("sigil fixture: celebration scene needs celebration/${kind.id()} source under ${root}")
+                        return 2u8
+                    }
+                    .Celebration(effect, move source)
                 }
             }
-            let scene: ui.Scene<runtime.Msg> = ui.Scene.open<runtime.Msg>(256u64, w, h)
-            scene.prefer(.Instant)
-            let _ = scene.step_host_with(state, mut sh, draw)
-            match runtime.fixture_seed_previews(mut state, mut sh, w, h, scene_name, runtime.asset_root()) {
-                .Ok(_) => {}
-                .Err(msg) => {
-                    std.sys.Stdio.eprintln("sigil fixture: $msg")
-                    return 2u8
-                }
-            }
-            let _ = scene.eph.focus_to(runtime.launcher_focus_id_at(state, w))
-            if state.inline_args.focus() is .Query && state.query_mode() is .Bar {
-                let _ = scene.eph.caret_to(runtime.query_id(), state.launcher.query().len().to_u32())
-            }
-            scene.invalidate()
-            let kind: ui.engine.FrameKind = scene.step_host_with(state, mut sh, draw)
-            let shot: bool = present_snap(mut sh, mut scene, kind, path)
-            state.previews.release_all(mut sh)
-            if seed_favicon {
-                state.favicons.release_all(mut sh)
-            }
-            state.symbols.release_all(mut sh)
-            if shot {
-                0u8
-            } else {
-                std.sys.Stdio.eprintln("sigil fixture: screenshot failed for ${path}")
-                1u8
-            }
+            finish_snap(move target, spec.seed_gif, spec.seed_favicon, scene_name, mut state, w_pt, h_pt, path)
         }
         .SettingsList => {
             let text: str = ""
@@ -106,55 +65,161 @@ priv fn capture(args: [str]) -> u8 needs { ui.WindowHost, sigil_host.Desktop, st
             }
             0u8
         }
-        .SettingsSnap(scene_name, path, w_pt, h_pt, theme) => {
+        .SettingsSnap(scene_name, path, w_pt, h_pt, theme, icon_set) => {
             let root: str = match runtime.asset_root() {
                 .Some(r) => r
                 .None => ""
             }
-            let panel: runtime.Panel = match theme {
-                .Some(_) => runtime.settings_fixture_panel_with_theme(scene_name, root, theme)
-                .None => runtime.settings_fixture_panel(scene_name, root)
-            }
-            let w: f32 = w_pt.to_f32()
-            let h: f32 = h_pt.to_f32()
-            let sh: ui.Window = ui.Window.open(w, h, "Sigil Settings fixture", .Dark, .Headless {})
-            if !sh.is_open() {
-                std.sys.Stdio.eprintln("sigil fixture: cannot open headless window")
-                return 1u8
-            }
-            defer sh.close()
-            let taken_load: Option<runtime.Preferences> = std.mem.replace(mut panel.preferences, .None)
-            let _n: u64 = match move taken_load {
-                .Some(prefs) => {
-                    let loaded: u64 = runtime.Preferences.load_symbols(mut prefs, mut sh)
-                    panel.preferences = .Some(prefs)
-                    loaded
-                }
-                .None => 0u64
-            }
-            let scene: ui.Scene<runtime.Msg> = ui.Scene.open<runtime.Msg>(256u64, w, h)
-            scene.prefer(.Instant)
-            let _ = scene.step_host_with(panel, mut sh, draw_settings_live)
-            scene.invalidate()
-            let kind: ui.engine.FrameKind = scene.step_host_with(panel, mut sh, draw_settings_live)
-            let shot: bool = present_snap(mut sh, mut scene, kind, path)
-            let taken_release: Option<runtime.Preferences> = std.mem.replace(mut panel.preferences, .None)
-            match move taken_release {
-                .Some(prefs) => prefs.symbols.release_all(mut sh)
-                .None => {}
-            }
-            if shot {
-                0u8
-            } else {
-                std.sys.Stdio.eprintln("sigil fixture: screenshot failed for ${path}")
-                1u8
-            }
+            let panel: runtime.Panel = runtime.settings_fixture_panel_with_appearance(scene_name, root, theme, icon_set)
+            finish_snap(.Settings, false, false, scene_name, mut panel, w_pt, h_pt, path)
         }
     }
 }
 
-// Shared present/save tail for launcher and Settings snaps; callers
-// own opening the headless window, loading glyphs, and releasing them.
+priv fn step_target(target: CaptureTarget, mut scene: ui.Scene<runtime.Msg>, state: runtime.Panel, mut sh: ui.Window) -> ui.engine.FrameKind needs { ui.WindowHost, std.sys.Clock } {
+    match target {
+        .Launcher => scene.step_host_with(state, mut sh, draw)
+        .Settings => scene.step_host_with(state, mut sh, draw_settings_live)
+        .Reminder => scene.step_host_with(state, mut sh, draw_reminder_fixture)
+        .Toast => scene.step_host_with(state, mut sh, draw_toast)
+        .Celebration(_, _) => scene.step_host_with(state, mut sh, draw_celebration_fixture)
+    }
+}
+
+// Shared headless capture pipeline for launcher, Settings, reminder,
+// toast, and celebration snaps. Opens the headless window, runs
+// target-specific resource setup, renders two frames, saves the PNG,
+// and releases target-owned GPU resources.
+priv fn finish_snap(move target: CaptureTarget, seed_gif: bool, seed_favicon: bool, scene_name: str, mut state: runtime.Panel, w_pt: u64, h_pt: u64, path: str) -> u8 needs { ui.WindowHost, sigil_host.Desktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock, sigil_host.CelebrationNative } {
+    let w: f32 = w_pt.to_f32()
+    let h: f32 = h_pt.to_f32()
+    let title: str = if target is .Settings { "Sigil Settings fixture" } else { "Sigil fixture" }
+    let sh: ui.Window = ui.Window.open(w, h, title, .Dark, .Headless {})
+    if !sh.is_open() {
+        std.sys.Stdio.eprintln("sigil fixture: cannot open headless window")
+        return 1u8
+    }
+    defer sh.close()
+    match target {
+        .Launcher => {
+            let root: Option<str> = runtime.asset_root()
+            match root {
+                .Some(r) => {
+                    let _old: runtime.SymbolCache = std.mem.replace(mut state.symbols, runtime.SymbolCache.new(r))
+                    let set: runtime.ThemeId = state.appearance().icons()
+                    let _n: u64 = state.symbols.load_set(mut sh, set)
+                }
+                .None => {}
+            }
+            if seed_gif {
+                match runtime.fixture_seed_previews(mut state, mut sh, w, h, scene_name, root) {
+                    .Ok(_) => {}
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("sigil fixture: $msg")
+                        return 2u8
+                    }
+                }
+            }
+            let _prepped: u64 = state.prepare_previews_sync(mut sh, h)
+            if seed_favicon {
+                match runtime.icons_fixture_seed_favicon(mut state, mut sh, root) {
+                    .Ok(_) => {}
+                    .Err(msg) => {
+                        std.sys.Stdio.eprintln("sigil fixture: $msg")
+                        return 2u8
+                    }
+                }
+            }
+        }
+        .Settings => {
+            let taken_load: Option<runtime.Preferences> = std.mem.replace(mut state.preferences, .None)
+            let _n: u64 = match move taken_load {
+                .Some(prefs) => {
+                    let loaded: u64 = runtime.Preferences.load_symbols(mut prefs, mut sh)
+                    state.preferences = .Some(prefs)
+                    loaded
+                }
+                .None => 0u64
+            }
+        }
+        .Reminder => {
+            let root: str = match runtime.asset_root() {
+                .Some(r) => r
+                .None => ""
+            }
+            let _loaded: u64 = state.load_reminder_images(mut sh, root)
+        }
+        .Toast => {}
+        .Celebration(effect, source) => {
+            let kind: runtime.CelebrationKind = effect.kind
+            let px_size = sh.pixel_size()
+            let (width, height) = runtime.celebration_fit(px_size.w.to_u64(), px_size.h.to_u64())
+            let .Some(renderer) = sigil_host.FrameRenderer.open(source, width, height) else {
+                std.sys.Stdio.eprintln("sigil fixture: celebration renderer refused ${kind.id()} at ${width}x${height}")
+                return 2u8
+            }
+            let elapsed_ms: u64 = runtime.celebration_elapsed_ms(effect, effect.start_ns, true)
+            let pixels: Option<Vec<u8>> = renderer.render(elapsed_ms)
+            sigil_host.FrameRenderer.close(move renderer)
+            let .Some(px) = pixels else {
+                std.sys.Stdio.eprintln("sigil fixture: celebration render failed for ${kind.id()}")
+                return 2u8
+            }
+            let expected: u64 = width * height * 4u64
+            if px.len() != expected {
+                std.sys.Stdio.eprintln("sigil fixture: celebration frame for ${kind.id()} is ${px.len()} bytes, expected ${expected}")
+                return 2u8
+            }
+            let id: ui.ImageId = sh.upload_image(px.view_of(), width, height)
+            if id.is_none() {
+                std.sys.Stdio.eprintln("sigil fixture: celebration image upload failed for ${kind.id()}")
+                return 1u8
+            }
+            state.celebration.image = id
+        }
+    }
+    let scene: ui.Scene<runtime.Msg> = ui.Scene.open<runtime.Msg>(256u64, w, h)
+    scene.prefer(.Instant)
+    let _ = step_target(target, mut scene, state, mut sh)
+    if target is .Launcher {
+        let _ = scene.eph.focus_to(runtime.launcher_focus_id_at(state, w))
+        if state.inline_args.focus() is .Query && state.query_mode() is .Bar {
+            let _ = scene.eph.caret_to(runtime.query_id(), state.launcher.query().len().to_u32())
+        }
+    }
+    scene.invalidate()
+    let kind: ui.engine.FrameKind = step_target(target, mut scene, state, mut sh)
+    let shot: bool = present_snap(mut sh, mut scene, kind, path)
+    match target {
+        .Launcher => {
+            state.previews.release_all(mut sh)
+            if seed_favicon {
+                state.favicons.release_all(mut sh)
+            }
+            state.symbols.release_all(mut sh)
+        }
+        .Settings => {
+            let taken_release: Option<runtime.Preferences> = std.mem.replace(mut state.preferences, .None)
+            match move taken_release {
+                .Some(prefs) => prefs.symbols.release_all(mut sh)
+                .None => {}
+            }
+        }
+        .Reminder => state.release_reminder_images(mut sh)
+        .Toast => {}
+        .Celebration(_, _) => {
+            sh.release_image(state.celebration.image)
+            state.celebration.image = ui.ImageId.none()
+        }
+    }
+    if shot {
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("sigil fixture: screenshot failed for ${path}")
+        1u8
+    }
+}
+
 priv fn present_snap(mut sh: ui.Window, mut scene: ui.Scene<runtime.Msg>, kind: ui.engine.FrameKind, path: str) -> bool needs { ui.WindowHost } {
     let _ = sh.present_offscreen(mut scene, kind, false)
     sh.screenshot(path)
@@ -168,137 +233,6 @@ priv fn draw_reminder_fixture(s: runtime.Panel, mut v: ui.View<runtime.Msg>) nee
     draw_reminder(s, clock, meridiem, mut v)
 }
 
-priv fn capture_reminder_fixture(mut state: runtime.Panel, w_pt: u64, h_pt: u64, path: str) -> u8 needs { ui.WindowHost, sigil_host.Desktop, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
-    let w: f32 = w_pt.to_f32()
-    let h: f32 = h_pt.to_f32()
-    let sh: ui.Window = ui.Window.open(w, h, "Sigil fixture", .Dark, .Headless {})
-    if !sh.is_open() {
-        std.sys.Stdio.eprintln("sigil fixture: cannot open headless window")
-        return 1u8
-    }
-    defer sh.close()
-    let root: str = match runtime.asset_root() {
-        .Some(r) => r
-        .None => ""
-    }
-    let _loaded: u64 = state.load_reminder_images(mut sh, root)
-    let scene: ui.Scene<runtime.Msg> = ui.Scene.open<runtime.Msg>(256u64, w, h)
-    scene.prefer(.Instant)
-    let _ = scene.step_host_with(state, mut sh, draw_reminder_fixture)
-    scene.invalidate()
-    let kind: ui.engine.FrameKind = scene.step_host_with(state, mut sh, draw_reminder_fixture)
-    let shot: bool = present_snap(mut sh, mut scene, kind, path)
-    state.release_reminder_images(mut sh)
-    if shot {
-        0u8
-    } else {
-        std.sys.Stdio.eprintln("sigil fixture: screenshot failed for ${path}")
-        1u8
-    }
-}
-
-// Toast fixture presentation: the production toast card alone in a
-// headless window at the toast overlay bounds (390x50 by default).
-// No icons or glyph sets are loaded: draw_toast needs only the
-// fitted text, exactly as in the live toast window.
-priv fn capture_toast_fixture(mut state: runtime.Panel, w_pt: u64, h_pt: u64, path: str) -> u8 needs { ui.WindowHost, std.sys.Stdio } {
-    let w: f32 = w_pt.to_f32()
-    let h: f32 = h_pt.to_f32()
-    let sh: ui.Window = ui.Window.open(w, h, "Sigil fixture", .Dark, .Headless {})
-    if !sh.is_open() {
-        std.sys.Stdio.eprintln("sigil fixture: cannot open headless window")
-        return 1u8
-    }
-    defer sh.close()
-    let scene: ui.Scene<runtime.Msg> = ui.Scene.open<runtime.Msg>(256u64, w, h)
-    scene.prefer(.Instant)
-    let _ = scene.step_host_with(state, mut sh, draw_toast)
-    scene.invalidate()
-    let kind: ui.engine.FrameKind = scene.step_host_with(state, mut sh, draw_toast)
-    let shot: bool = present_snap(mut sh, mut scene, kind, path)
-    if shot {
-        0u8
-    } else {
-        std.sys.Stdio.eprintln("sigil fixture: screenshot failed for ${path}")
-        1u8
-    }
-}
-// Celebration fixture scenes: celebration-<id> for each of the
-// eight CelebrationKind.all() ids, appended after theme-toast so
-// the existing scene order is preserved. The name resolves through
-// the kind ids, never a hand-copied list.
-
 priv fn draw_celebration_fixture(s: runtime.Panel, mut v: ui.View<runtime.Msg>) {
     draw_celebration_image(s.celebration.image, mut v)
-}
-
-// Celebration fixture presentation: the production celebration
-// image alone in a headless stock window (no launcher chrome),
-// exactly as the live stock overlay draws it. The representative
-// frame is rendered through the live path pieces -- source lookup,
-// fit size and elapsed time -- with reduced motion set so
-// celebration_elapsed_ms yields the kind's representative frame.
-// Failures (no asset root or source, refused renderer or render,
-// wrong-sized frame, failed upload or screenshot) return nonzero
-// after releasing the renderer and the uploaded image.
-priv fn capture_celebration_fixture(mut state: runtime.Panel, scene_name: str, w_pt: u64, h_pt: u64, path: str) -> u8 needs { ui.WindowHost, sigil_host.Desktop, std.sys.Fs, std.sys.Stdio, sigil_host.CelebrationNative } {
-    let .Some(kind) = runtime.celebration_fixture_kind(scene_name) else {
-        std.sys.Stdio.eprintln("sigil fixture: unknown celebration scene: ${scene_name}")
-        return 2u8
-    }
-    let effect: runtime.Celebration = runtime.Celebration.new(kind, 0u64)
-    let .Some(root) = runtime.asset_root() else {
-        std.sys.Stdio.eprintln("sigil fixture: celebration scene needs an asset root")
-        return 2u8
-    }
-    let .Some(source) = runtime.celebration_source(root, effect) else {
-        std.sys.Stdio.eprintln("sigil fixture: celebration scene needs celebration/${kind.id()} source under ${root}")
-        return 2u8
-    }
-    let w: f32 = w_pt.to_f32()
-    let h: f32 = h_pt.to_f32()
-    let sh: ui.Window = ui.Window.open(w, h, "Sigil fixture", .Dark, .Headless {})
-    if !sh.is_open() {
-        std.sys.Stdio.eprintln("sigil fixture: cannot open headless window")
-        return 1u8
-    }
-    defer sh.close()
-    let pixels = sh.pixel_size()
-    let (width, height) = runtime.celebration_fit(pixels.w.to_u64(), pixels.h.to_u64())
-    let .Some(renderer) = sigil_host.FrameRenderer.open(source, width, height) else {
-        std.sys.Stdio.eprintln("sigil fixture: celebration renderer refused ${kind.id()} at ${width}x${height}")
-        return 2u8
-    }
-    let elapsed_ms: u64 = runtime.celebration_elapsed_ms(effect, effect.start_ns, true)
-    let pixels: Option<Vec<u8>> = renderer.render(elapsed_ms)
-    sigil_host.FrameRenderer.close(move renderer)
-    let .Some(px) = pixels else {
-        std.sys.Stdio.eprintln("sigil fixture: celebration render failed for ${kind.id()}")
-        return 2u8
-    }
-    let expected: u64 = width * height * 4u64
-    if px.len() != expected {
-        std.sys.Stdio.eprintln("sigil fixture: celebration frame for ${kind.id()} is ${px.len()} bytes, expected ${expected}")
-        return 2u8
-    }
-    let id: ui.ImageId = sh.upload_image(px.view_of(), width, height)
-    if id.is_none() {
-        std.sys.Stdio.eprintln("sigil fixture: celebration image upload failed for ${kind.id()}")
-        return 1u8
-    }
-    state.celebration.image = id
-    let scene: ui.Scene<runtime.Msg> = ui.Scene.open<runtime.Msg>(256u64, w, h)
-    scene.prefer(.Instant)
-    let _ = scene.step_host_with(state, mut sh, draw_celebration_fixture)
-    scene.invalidate()
-    let frame_kind: ui.engine.FrameKind = scene.step_host_with(state, mut sh, draw_celebration_fixture)
-    let shot: bool = present_snap(mut sh, mut scene, frame_kind, path)
-    sh.release_image(id)
-    state.celebration.image = ui.ImageId.none()
-    if shot {
-        0u8
-    } else {
-        std.sys.Stdio.eprintln("sigil fixture: screenshot failed for ${path}")
-        1u8
-    }
 }
