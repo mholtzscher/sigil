@@ -1,0 +1,450 @@
+namespace sigil_letterbox
+
+// Pure display and region geometry, ported from Letterbox's
+// display.rs and region.rs. Region rects are in points local to their
+// display with a top-left origin (matching ScreenCaptureKit sourceRect).
+
+/// Vendor ID reserved for Letterbox's own virtual display so physical
+/// display queries exclude it.
+pub const VIRTUAL_VENDOR_ID: u32 = 0x4C42u32
+
+pub const MIN_WIDTH: f64 = 160.0
+pub const MIN_HEIGHT: f64 = 90.0
+
+/// Thickness of the frame overlay's grip ring in points.
+pub const BORDER: f64 = 10.0
+
+/// Length of each of the two arms of a corner grip in points.
+pub const CORNER_ARM: f64 = 16.0
+
+/// A connected physical display. `origin_x` / `origin_y` are in
+/// CoreGraphics global point space (top-left of main display, y down).
+@derive(Copy, Eq)
+pub struct DisplayGeom {
+    pub id: u32
+    pub origin_x: f64
+    pub origin_y: f64
+    pub width_pts: f64
+    pub height_pts: f64
+    pub scale: f64
+    pub is_main: bool
+}
+
+pub fn DisplayGeom.pixel_width(d: DisplayGeom) -> u32 {
+    std.f64.round(d.width_pts * d.scale).to_u32_sat()
+}
+
+pub fn DisplayGeom.pixel_height(d: DisplayGeom) -> u32 {
+    std.f64.round(d.height_pts * d.scale).to_u32_sat()
+}
+
+/// Backing pixels per point from one display mode's unrotated pixel
+/// and point widths (holds for rotated displays too).
+pub fn mode_scale(pixel_width: u64, point_width: u64) -> f64 {
+    if pixel_width > 0u64 && point_width > 0u64 {
+        pixel_width.to_f64() / point_width.to_f64()
+    } else {
+        1.0
+    }
+}
+
+@derive(Copy, Eq)
+pub struct RectPts {
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+@derive(Copy, Eq)
+pub struct Region {
+    pub display_id: u32
+    pub rect: RectPts
+}
+
+/// On-disk representation persisted under Sigil's letterbox data dir.
+@derive(std.Json, Copy, Eq)
+pub struct SavedRegion {
+    pub version: u32
+    pub display_id: u32
+    pub x: f64
+    pub y: f64
+    pub width: f64
+    pub height: f64
+}
+
+pub const SAVED_REGION_VERSION: u32 = 1u32
+
+pub fn SavedRegion.from_region(r: Region) -> SavedRegion {
+    SavedRegion {
+        version: SAVED_REGION_VERSION
+        display_id: r.display_id
+        x: r.rect.x
+        y: r.rect.y
+        width: r.rect.width
+        height: r.rect.height
+    }
+}
+
+pub fn SavedRegion.to_region(s: SavedRegion) -> Option<Region> {
+    if s.version != SAVED_REGION_VERSION {
+        return .None
+    }
+    if !std.f64.is_finite(s.x) || !std.f64.is_finite(s.y) || !std.f64.is_finite(s.width) || !std.f64.is_finite(s.height) {
+        return .None
+    }
+    if s.width <= 0.0 || s.height <= 0.0 {
+        return .None
+    }
+    .Some(Region {
+        display_id: s.display_id
+        rect: RectPts { x: s.x, y: s.y, width: s.width, height: s.height }
+    })
+}
+
+@derive(Copy, Eq, Show)
+pub enum Preset {
+    Centered1080
+    Centered720
+    LeftThird
+    MiddleThird
+    CenterHalf
+    RightThird
+}
+
+pub fn Preset.all() -> Vec<Preset> {
+    [
+        .Centered1080
+        .Centered720
+        .LeftThird
+        .MiddleThird
+        .CenterHalf
+        .RightThird
+    ]
+}
+
+pub fn Preset.id(p: Preset) -> str {
+    match p {
+        .Centered1080 => "preset-1080"
+        .Centered720 => "preset-720"
+        .LeftThird => "preset-left"
+        .MiddleThird => "preset-middle"
+        .CenterHalf => "preset-center-half"
+        .RightThird => "preset-right"
+    }
+}
+
+pub fn Preset.from_id(id: str) -> Option<Preset> {
+    match id {
+        "preset-1080" => .Some(.Centered1080)
+        "preset-720" => .Some(.Centered720)
+        "preset-left" => .Some(.LeftThird)
+        "preset-middle" => .Some(.MiddleThird)
+        "preset-center-half" => .Some(.CenterHalf)
+        "preset-right" => .Some(.RightThird)
+        _ => .None
+    }
+}
+
+pub fn Preset.label(p: Preset) -> str {
+    match p {
+        .Centered1080 => "1920\u{00d7}1080 centered"
+        .Centered720 => "1280\u{00d7}720 centered"
+        .LeftThird => "Left third"
+        .MiddleThird => "Middle third"
+        .CenterHalf => "Center half"
+        .RightThird => "Right third"
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Corner {
+    TopLeft
+    TopRight
+    BottomLeft
+    BottomRight
+}
+
+@derive(Copy, Eq, Show)
+pub enum Grip {
+    Edge
+    Corner(Corner)
+}
+
+@derive(Eq)
+pub struct FrameStyle {
+    pub dashed: bool
+    pub color: str
+    pub label: str
+}
+
+/// A length in points as whole output pixels, never below 2.
+pub fn to_pixels(points: f64, scale: f64) -> u32 {
+    let raw: u32 = std.f64.round(points * scale).to_u32_sat()
+    if raw < 2u32 { 2u32 } else { raw }
+}
+
+pub fn pixel_size(rect: RectPts, scale: f64) -> (u32, u32) {
+    (to_pixels(rect.width, scale), to_pixels(rect.height, scale))
+}
+
+/// Rounded down to even pixel dimensions, never below 2 (for future
+/// virtual display modes and video encoders).
+pub fn even_pixels(w: u32, h: u32) -> (u32, u32) {
+    let ew: u32 = w - (w % 2u32)
+    let eh: u32 = h - (h % 2u32)
+    (if ew < 2u32 { 2u32 } else { ew }, if eh < 2u32 { 2u32 } else { eh })
+}
+
+pub fn size_label(rect: RectPts, scale: f64) -> str {
+    let (w, h) = pixel_size(rect, scale)
+    "${w}\u{00d7}${h}"
+}
+
+/// Dashed orange while choosing the region, solid red while sharing.
+pub fn frame_style(sharing: bool, rect: RectPts, scale: f64) -> FrameStyle {
+    let size: str = size_label(rect, scale)
+    if sharing {
+        FrameStyle { dashed: false, color: "#FF453A", label: "\u{25cf} Sharing $size" }
+    } else {
+        FrameStyle { dashed: true, color: "#FF9F0A", label: size }
+    }
+}
+
+priv fn safe_clamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if lo > hi {
+        return lo
+    }
+    if x < lo { lo } else if x > hi { hi } else { x }
+}
+
+/// Limits size between minimum and display bounds, then keeps rect inside.
+pub fn clamp(rect: RectPts, display: DisplayGeom) -> RectPts {
+    let min_w: f64 = std.f64.min(MIN_WIDTH, display.width_pts)
+    let min_h: f64 = std.f64.min(MIN_HEIGHT, display.height_pts)
+    let w: f64 = safe_clamp(rect.width, min_w, display.width_pts)
+    let h: f64 = safe_clamp(rect.height, min_h, display.height_pts)
+    let max_x: f64 = std.f64.max(0.0, display.width_pts - w)
+    let max_y: f64 = std.f64.max(0.0, display.height_pts - h)
+    RectPts {
+        x: safe_clamp(rect.x, 0.0, max_x)
+        y: safe_clamp(rect.y, 0.0, max_y)
+        width: w
+        height: h
+    }
+}
+
+priv fn centered(width_px: f64, height_px: f64, display: DisplayGeom) -> RectPts {
+    let scale: f64 = if display.scale > 0.0 { display.scale } else { 1.0 }
+    let w: f64 = std.f64.min(width_px / scale, display.width_pts)
+    let h: f64 = std.f64.min(height_px / scale, display.height_pts)
+    clamp(
+        RectPts {
+            x: std.f64.round((display.width_pts - w) / 2.0)
+            y: std.f64.round((display.height_pts - h) / 2.0)
+            width: w
+            height: h
+        },
+        display,
+    )
+}
+
+priv fn third_edge(index: u32, display: DisplayGeom) -> f64 {
+    let scale: f64 = if display.scale > 0.0 { display.scale } else { 1.0 }
+    std.f64.round(index.to_f64() * display.width_pts * scale / 3.0) / scale
+}
+
+priv fn third(index: u32, display: DisplayGeom) -> RectPts {
+    let left: f64 = third_edge(index, display)
+    let right: f64 = third_edge(index + 1u32, display)
+    clamp(
+        RectPts {
+            x: left
+            y: 0.0
+            width: right - left
+            height: display.height_pts
+        },
+        display,
+    )
+}
+
+priv fn center_half(display: DisplayGeom) -> RectPts {
+    let scale: f64 = if display.scale > 0.0 { display.scale } else { 1.0 }
+    let total: f64 = std.f64.round(display.width_pts * scale)
+    let w_px: f64 = std.f64.round(total / 2.0)
+    clamp(
+        RectPts {
+            x: std.f64.floor((total - w_px) / 2.0) / scale
+            y: 0.0
+            width: w_px / scale
+            height: display.height_pts
+        },
+        display,
+    )
+}
+
+pub fn preset_rect(preset: Preset, display: DisplayGeom) -> RectPts {
+    match preset {
+        .Centered1080 => centered(1920.0, 1080.0, display)
+        .Centered720 => centered(1280.0, 720.0, display)
+        .LeftThird => third(0u32, display)
+        .MiddleThird => third(1u32, display)
+        .CenterHalf => center_half(display)
+        .RightThird => third(2u32, display)
+    }
+}
+
+/// Edge drag: `start` moved by pointer delta, rounded and clamped.
+pub fn moved(start: RectPts, dx: f64, dy: f64, display: DisplayGeom) -> RectPts {
+    clamp(
+        RectPts {
+            x: std.f64.round(start.x + dx)
+            y: std.f64.round(start.y + dy)
+            width: start.width
+            height: start.height
+        },
+        display,
+    )
+}
+
+priv fn resize_axis(low: f64, length: f64, delta: f64, drags_low: bool, minimum: f64, limit: f64) -> (f64, f64) {
+    let high: f64 = low + length
+    let min_len: f64 = std.f64.min(minimum, limit)
+    if drags_low {
+        let new_low: f64 = std.f64.max(0.0, std.f64.min(std.f64.round(low + delta), high - min_len))
+        (new_low, high - new_low)
+    } else {
+        let new_high: f64 = std.f64.min(limit, std.f64.max(std.f64.round(high + delta), low + min_len))
+        (low, new_high - low)
+    }
+}
+
+/// Corner drag from `start`: opposite corner remains fixed.
+pub fn resized(start: RectPts, corner: Corner, dx: f64, dy: f64, display: DisplayGeom) -> RectPts {
+    let base: RectPts = clamp(start, display)
+    let left: bool = corner == .TopLeft || corner == .BottomLeft
+    let top: bool = corner == .TopLeft || corner == .TopRight
+    let (x, w) = resize_axis(base.x, base.width, dx, left, MIN_WIDTH, display.width_pts)
+    let (y, h) = resize_axis(base.y, base.height, dy, top, MIN_HEIGHT, display.height_pts)
+    clamp(RectPts { x: x, y: y, width: w, height: h }, display)
+}
+
+@derive(Copy, Eq)
+pub struct OverlayGeometry {
+    pub window: RectPts
+    pub area: RectPts
+}
+
+/// Region grown by `BORDER`, cut off at display edges.
+pub fn overlay_geometry(area: RectPts, display: DisplayGeom) -> OverlayGeometry {
+    let x: f64 = std.f64.max(0.0, area.x - BORDER)
+    let y: f64 = std.f64.max(0.0, area.y - BORDER)
+    let right: f64 = std.f64.min(display.width_pts, area.x + area.width + BORDER)
+    let bottom: f64 = std.f64.min(display.height_pts, area.y + area.height + BORDER)
+    OverlayGeometry {
+        window: RectPts { x: x, y: y, width: std.f64.max(0.0, right - x), height: std.f64.max(0.0, bottom - y) }
+        area: RectPts { x: area.x - x, y: area.y - y, width: area.width, height: area.height }
+    }
+}
+
+/// Left, top, right, bottom insets from the overlay window edges so the
+/// outline hugs the region from outside where room permits.
+pub fn outline_insets(g: OverlayGeometry, line: f64) -> (f64, f64, f64, f64) {
+    let l: f64 = std.f64.max(0.0, g.area.x - line)
+    let t: f64 = std.f64.max(0.0, g.area.y - line)
+    let r: f64 = std.f64.max(0.0, (g.window.width - g.area.x - g.area.width) - line)
+    let b: f64 = std.f64.max(0.0, (g.window.height - g.area.y - g.area.height) - line)
+    (l, t, r, b)
+}
+
+/// The 12 hit rects local to an overlay window of `(width, height)`:
+/// 4 edges + 4 L-shaped corners (2 rects each).
+pub fn grip_rects(width: f64, height: f64) -> Vec<(Grip, RectPts)> {
+    let right: f64 = width - BORDER
+    let bottom: f64 = height - BORDER
+    let far_x: f64 = width - CORNER_ARM
+    let far_y: f64 = height - CORNER_ARM
+    let middle_w: f64 = std.f64.max(0.0, width - 2.0 * CORNER_ARM)
+    let middle_h: f64 = std.f64.max(0.0, height - 2.0 * CORNER_ARM)
+    let stem: f64 = std.f64.max(0.0, CORNER_ARM - BORDER)
+    [
+        (.Edge, RectPts { x: CORNER_ARM, y: 0.0, width: middle_w, height: BORDER })
+        (.Edge, RectPts { x: CORNER_ARM, y: bottom, width: middle_w, height: BORDER })
+        (.Edge, RectPts { x: 0.0, y: CORNER_ARM, width: BORDER, height: middle_h })
+        (.Edge, RectPts { x: right, y: CORNER_ARM, width: BORDER, height: middle_h })
+        (.Corner(.TopLeft), RectPts { x: 0.0, y: 0.0, width: CORNER_ARM, height: BORDER })
+        (.Corner(.TopLeft), RectPts { x: 0.0, y: BORDER, width: BORDER, height: stem })
+        (.Corner(.TopRight), RectPts { x: far_x, y: 0.0, width: CORNER_ARM, height: BORDER })
+        (.Corner(.TopRight), RectPts { x: right, y: BORDER, width: BORDER, height: stem })
+        (.Corner(.BottomLeft), RectPts { x: 0.0, y: bottom, width: CORNER_ARM, height: BORDER })
+        (.Corner(.BottomLeft), RectPts { x: 0.0, y: far_y, width: BORDER, height: stem })
+        (.Corner(.BottomRight), RectPts { x: far_x, y: bottom, width: CORNER_ARM, height: BORDER })
+        (.Corner(.BottomRight), RectPts { x: right, y: far_y, width: BORDER, height: stem })
+    ]
+}
+
+/// Widest display in pixels (the ultrawide); main display wins ties.
+pub fn default_display(displays: [DisplayGeom]) -> Option<DisplayGeom> {
+    if displays.is_empty() {
+        return .None
+    }
+    let best: DisplayGeom = displays[0u64]
+    for i in 1..displays.len() {
+        let d: DisplayGeom = displays[i]
+        let dw: u32 = d.pixel_width()
+        let bw: u32 = best.pixel_width()
+        if dw > bw || (dw == bw && d.is_main && !best.is_main) {
+            best = d
+        }
+    }
+    .Some(best)
+}
+
+/// Saved region clamped to its display, or Centered1080 on the default
+/// display when absent or its display disappeared.
+pub fn resolve(saved: Option<Region>, displays: [DisplayGeom]) -> Option<Region> {
+    if saved is .Some(s) {
+        for d in displays {
+            if d.id == s.display_id {
+                return .Some(Region { display_id: d.id, rect: clamp(s.rect, d) })
+            }
+        }
+    }
+    let .Some(d) = default_display(displays) else { return .None }
+    .Some(Region { display_id: d.id, rect: preset_rect(.Centered1080, d) })
+}
+
+/// Shrinks `(w, h)` proportionally until it fits within `(max_w, max_h)`.
+pub fn fit_within(w: f64, h: f64, max_w: f64, max_h: f64) -> (f64, f64) {
+    if w <= 0.0 || h <= 0.0 {
+        return (0.0, 0.0)
+    }
+    let factor: f64 = std.f64.min(1.0, std.f64.min(max_w / w, max_h / h))
+    (w * factor, h * factor)
+}
+
+pub fn mirror_size(rect: RectPts, max_w: f64, max_h: f64) -> (f64, f64) {
+    fit_within(rect.width, rect.height, max_w, max_h)
+}
+
+pub fn mirror_min_size(rect: RectPts) -> (f64, f64) {
+    fit_within(rect.width, rect.height, MIN_WIDTH, MIN_HEIGHT)
+}
+
+pub fn reshaped_size(cur_w: f64, cur_h: f64, rect: RectPts, max_w: f64, max_h: f64) -> (f64, f64) {
+    let area: f64 = rect.width * rect.height
+    if area <= 0.0 {
+        return (cur_w, cur_h)
+    }
+    let factor: f64 = std.f64.sqrt((cur_w * cur_h) / area)
+    fit_within(rect.width * factor, rect.height * factor, max_w, max_h)
+}
+
+/// Global origin placing a secondary display touching `source` only at
+/// its bottom-right corner (for future Virtual Display placement).
+pub fn corner_origin(source: DisplayGeom) -> (i32, i32) {
+    (
+        std.f64.round(source.origin_x + source.width_pts).to_i32_sat(),
+        std.f64.round(source.origin_y + source.height_pts).to_i32_sat(),
+    )
+}

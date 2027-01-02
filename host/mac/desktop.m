@@ -26,6 +26,7 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 - (void)sigilSettings:(id)sender;
 - (void)sigilFinder:(id)sender;
 - (void)sigilQuit:(id)sender;
+- (void)sigilTaggedAction:(id)sender;
 @end
 
 @implementation SigilDesktopTarget
@@ -45,6 +46,12 @@ extern uint64_t blood_ui_post_event(uint64_t host, uint64_t kind, uint64_t mods,
 - (void)sigilSettings:(id)sender { (void)sender; [self postAction:1]; }
 - (void)sigilFinder:(id)sender { (void)sender; [self postAction:2]; }
 - (void)sigilQuit:(id)sender { (void)sender; [self postAction:3]; }
+- (void)sigilTaggedAction:(id)sender {
+    if (![sender isKindOfClass:[NSMenuItem class]]) return;
+    NSInteger tag = [(NSMenuItem *)sender tag];
+    if (tag <= 0) return;
+    (void)blood_ui_post_event(_host, _event_kind, 0u, (int64_t)(uint32_t)tag, 0);
+}
 @end
 
 @interface SigilReopenTarget : NSObject {
@@ -100,6 +107,8 @@ static SigilLaunchWatch *sigil_launch_watch;
 
 static NSStatusItem *sigil_status_item;
 static NSMenuItem *sigil_show_item;
+static NSMenuItem *sigil_settings_item;
+static NSMutableArray<NSMenuItem *> *sigil_letterbox_items;
 static SigilDesktopTarget *sigil_desktop_target;
 static SigilReopenTarget *sigil_reopen_target;
 
@@ -142,8 +151,9 @@ bool sigil_desktop_install(uint64_t host, uint32_t event_kind,
         SigilDesktopTarget *target = [[SigilDesktopTarget alloc] initWithHost:host eventKind:event_kind ids:ids];
         NSMenu *menu = [[NSMenu alloc] initWithTitle:@""];
         NSMenuItem *show = sigil_menu_item(title, @selector(sigilShow:), target);
+        NSMenuItem *settings = sigil_menu_item(@"Settings…", @selector(sigilSettings:), target);
         [menu addItem:show];
-        [menu addItem:sigil_menu_item(@"Settings…", @selector(sigilSettings:), target)];
+        [menu addItem:settings];
         [menu addItem:[NSMenuItem separatorItem]];
         [menu addItem:sigil_menu_item(@"Show in Finder", @selector(sigilFinder:), target)];
         [menu addItem:[NSMenuItem separatorItem]];
@@ -157,7 +167,73 @@ bool sigil_desktop_install(uint64_t host, uint32_t event_kind,
 
         sigil_status_item = item;
         sigil_show_item = show;
+        sigil_settings_item = settings;
+        sigil_letterbox_items = [NSMutableArray array];
         sigil_desktop_target = target;
+        return true;
+    }
+}
+
+static NSMenuItem *sigil_tagged_menu_item(NSString *title, uint32_t tag_id, id target) {
+    NSMenuItem *item = [[NSMenuItem alloc] initWithTitle:title action:@selector(sigilTaggedAction:) keyEquivalent:@""];
+    item.target = target;
+    item.tag = (NSInteger)tag_id;
+    return item;
+}
+
+bool sigil_desktop_set_letterbox_menu(bool enabled, bool sharing, bool frame_visible,
+                                      uint32_t id_sharing, uint32_t id_frame,
+                                      uint32_t id_p1080, uint32_t id_p720,
+                                      uint32_t id_pleft, uint32_t id_pmiddle,
+                                      uint32_t id_pcenter_half, uint32_t id_pright) {
+    if (![NSThread isMainThread] || !sigil_status_item || !sigil_status_item.menu || !sigil_settings_item || !sigil_desktop_target) {
+        return false;
+    }
+    @autoreleasepool {
+        NSMenu *menu = sigil_status_item.menu;
+        for (NSMenuItem *existing in sigil_letterbox_items) {
+            if ([menu indexOfItem:existing] != -1) {
+                [menu removeItem:existing];
+            }
+        }
+        [sigil_letterbox_items removeAllObjects];
+        if (!enabled) {
+            return true;
+        }
+        NSInteger anchor = [menu indexOfItem:sigil_settings_item];
+        if (anchor < 0) return false;
+
+        NSArray<NSMenuItem *> *presets = @[
+            sigil_tagged_menu_item(@"1920\u00d71080 centered", id_p1080, sigil_desktop_target),
+            sigil_tagged_menu_item(@"1280\u00d7720 centered", id_p720, sigil_desktop_target),
+            sigil_tagged_menu_item(@"Left third", id_pleft, sigil_desktop_target),
+            sigil_tagged_menu_item(@"Middle third", id_pmiddle, sigil_desktop_target),
+            sigil_tagged_menu_item(@"Center half", id_pcenter_half, sigil_desktop_target),
+            sigil_tagged_menu_item(@"Right third", id_pright, sigil_desktop_target),
+        ];
+        NSMenu *sizeMenu = [[NSMenu alloc] initWithTitle:@"Frame Size"];
+        for (NSMenuItem *p in presets) {
+            [sizeMenu addItem:p];
+        }
+        NSMenuItem *sizeRoot = [[NSMenuItem alloc] initWithTitle:@"Frame Size" action:nil keyEquivalent:@""];
+        sizeRoot.submenu = sizeMenu;
+
+        NSMenuItem *header = [[NSMenuItem alloc] initWithTitle:(sharing ? @"Letterbox (Sharing)" : @"Letterbox") action:nil keyEquivalent:@""];
+        header.enabled = NO;
+
+        NSArray<NSMenuItem *> *items = @[
+            [NSMenuItem separatorItem],
+            header,
+            sigil_tagged_menu_item(sharing ? @"Stop Sharing" : @"Start Sharing", id_sharing, sigil_desktop_target),
+            sigil_tagged_menu_item(frame_visible ? @"Hide Frame" : @"Show Frame", id_frame, sigil_desktop_target),
+            sizeRoot,
+        ];
+        NSInteger insertAt = anchor + 1;
+        for (NSMenuItem *entry in items) {
+            [menu insertItem:entry atIndex:insertAt];
+            [sigil_letterbox_items addObject:entry];
+            insertAt += 1;
+        }
         return true;
     }
 }
@@ -177,6 +253,8 @@ bool sigil_desktop_teardown(void) {
     [[NSStatusBar systemStatusBar] removeStatusItem:sigil_status_item];
     sigil_status_item = nil;
     sigil_show_item = nil;
+    sigil_settings_item = nil;
+    sigil_letterbox_items = nil;
     sigil_desktop_target = nil;
     return true;
 }

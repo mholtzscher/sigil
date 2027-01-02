@@ -1,0 +1,198 @@
+namespace sigil_host
+
+// macOS 15+ ScreenCaptureKit region capture, click-through frame
+// overlay, display enumeration, and mirror window sink behind a narrow
+// service so tests and offline fixtures stay completely synthetic.
+
+pub const LETTERBOX_MAX_JSON_BYTES: u64 = 65536u64
+
+@derive(Eq)
+pub enum LetterboxEvent {
+    FrameDragged {
+        display_id: u32
+        x: f64
+        y: f64
+        width: f64
+        height: f64
+        done: bool
+    }
+    CaptureStarted { session: u64 }
+    CaptureFailed { session: u64, at_start: bool, error: str }
+    MirrorClosed { session: u64 }
+    DisplaysChanged
+    OverlayToggleSharing
+    OverlayHideFrame
+}
+
+pub service Letterbox {
+    fn install(host: u64, event_kind: u32, wake_id: u32) -> bool;
+    fn teardown() -> bool;
+    fn displays() -> Vec<sigil_letterbox.DisplayGeom>;
+    fn permission_granted() -> bool;
+    fn request_permission() -> bool;
+    fn open_permission_settings() -> bool;
+    fn frame_set(display: sigil_letterbox.DisplayGeom, rect: sigil_letterbox.RectPts, sharing: bool) -> bool;
+    fn frame_hide() -> bool;
+    fn share_start(session: u64, display: sigil_letterbox.DisplayGeom, rect: sigil_letterbox.RectPts, mode: sigil_letterbox.OutputMode) -> bool;
+    fn share_update(session: u64, display: sigil_letterbox.DisplayGeom, rect: sigil_letterbox.RectPts) -> bool;
+    fn share_stop() -> bool;
+    fn poll_event() -> Option<LetterboxEvent>;
+}
+
+pub extern service LetterboxNative {
+    fn install(host: u64, event_kind: u32, wake_id: u32) -> bool = "sigil_letterbox_install"
+    fn teardown() -> bool = "sigil_letterbox_teardown"
+    fn displays(mut out: [u8]) -> i64 = "sigil_letterbox_displays"
+    fn permission_granted() -> bool = "sigil_letterbox_permission_granted"
+    fn request_permission() -> bool = "sigil_letterbox_request_permission"
+    fn open_permission_settings() -> bool = "sigil_letterbox_open_permission_settings"
+    fn frame_set(display_id: u32, origin_x: f64, origin_y: f64, disp_w: f64, disp_h: f64, scale: f64, x: f64, y: f64, w: f64, h: f64, sharing: bool) -> bool = "sigil_letterbox_frame_set"
+    fn frame_hide() -> bool = "sigil_letterbox_frame_hide"
+    fn share_start(session: u64, display_id: u32, origin_x: f64, origin_y: f64, disp_w: f64, disp_h: f64, scale: f64, x: f64, y: f64, w: f64, h: f64, mode: u32) -> bool = "sigil_letterbox_share_start"
+    fn share_update(session: u64, display_id: u32, scale: f64, x: f64, y: f64, w: f64, h: f64) -> bool = "sigil_letterbox_share_update"
+    fn share_stop() -> bool = "sigil_letterbox_share_stop"
+    fn poll_event(mut out: [u8]) -> i64 = "sigil_letterbox_poll_event"
+}
+
+@derive(std.Json, Copy)
+priv struct WireDisplay {
+    pub id: u32
+    pub origin_x: f64
+    pub origin_y: f64
+    pub width_pts: f64
+    pub height_pts: f64
+    pub scale: f64
+    pub is_main: bool
+}
+
+@derive(std.Json)
+priv struct WireEvent {
+    pub kind: str
+    pub session: u64 = 0u64
+    pub display_id: u32 = 0u32
+    pub x: f64 = 0.0
+    pub y: f64 = 0.0
+    pub width: f64 = 0.0
+    pub height: f64 = 0.0
+    pub done: bool = false
+    pub at_start: bool = false
+    pub error: str = ""
+}
+
+pub fn decode_displays_json(text: str) -> Vec<sigil_letterbox.DisplayGeom> {
+    let .Ok(raw) = try std.json.decode<Vec<WireDisplay>>(text) else { return [] }
+    let out: Vec<sigil_letterbox.DisplayGeom> = []
+    for d in raw {
+        if !std.f64.is_finite(d.origin_x) || !std.f64.is_finite(d.origin_y) || !std.f64.is_finite(d.width_pts) || !std.f64.is_finite(d.height_pts) || !std.f64.is_finite(d.scale) {
+            continue
+        }
+        if d.width_pts <= 0.0 || d.height_pts <= 0.0 || d.scale <= 0.0 {
+            continue
+        }
+        out.push(sigil_letterbox.DisplayGeom {
+            id: d.id
+            origin_x: d.origin_x
+            origin_y: d.origin_y
+            width_pts: d.width_pts
+            height_pts: d.height_pts
+            scale: d.scale
+            is_main: d.is_main
+        })
+    }
+    out
+}
+
+pub fn decode_event_json(text: str) -> Option<LetterboxEvent> {
+    let .Ok(ev) = try std.json.decode<WireEvent>(text) else { return .None }
+    match ev.kind {
+        "frame_dragged" => {
+            if !std.f64.is_finite(ev.x) || !std.f64.is_finite(ev.y) || !std.f64.is_finite(ev.width) || !std.f64.is_finite(ev.height) {
+                return .None
+            }
+            .Some(.FrameDragged { display_id: ev.display_id, x: ev.x, y: ev.y, width: ev.width, height: ev.height, done: ev.done })
+        }
+        "capture_started" => .Some(.CaptureStarted { session: ev.session })
+        "capture_failed" => .Some(.CaptureFailed { session: ev.session, at_start: ev.at_start, error: ev.error })
+        "mirror_closed" => .Some(.MirrorClosed { session: ev.session })
+        "displays_changed" => .Some(.DisplaysChanged)
+        "overlay_toggle_sharing" => .Some(.OverlayToggleSharing)
+        "overlay_hide_frame" => .Some(.OverlayHideFrame)
+        _ => .None
+    }
+}
+
+priv fn mode_code(mode: sigil_letterbox.OutputMode) -> u32 {
+    match mode {
+        .Mirror => 0u32
+    }
+}
+
+pub layer Letterbox.Live: Letterbox needs { LetterboxNative } {
+    fn install(host: u64, event_kind: u32, wake_id: u32) -> bool {
+        LetterboxNative.install(host, event_kind, wake_id)
+    }
+    fn teardown() -> bool {
+        LetterboxNative.teardown()
+    }
+    fn displays() -> Vec<sigil_letterbox.DisplayGeom> {
+        let buf: Vec<u8> = Vec.filled<u8>(LETTERBOX_MAX_JSON_BYTES, 0u8)
+        let n: i64 = LetterboxNative.displays(mut buf)
+        if n <= 0i64 || n.to_u64() > buf.len() {
+            return []
+        }
+        buf.truncate(n.to_u64())
+        let .Ok(text) = try std.text.from_utf8_slice(buf.view_of()) else { return [] }
+        decode_displays_json(text)
+    }
+    fn permission_granted() -> bool {
+        LetterboxNative.permission_granted()
+    }
+    fn request_permission() -> bool {
+        LetterboxNative.request_permission()
+    }
+    fn open_permission_settings() -> bool {
+        LetterboxNative.open_permission_settings()
+    }
+    fn frame_set(display: sigil_letterbox.DisplayGeom, rect: sigil_letterbox.RectPts, sharing: bool) -> bool {
+        LetterboxNative.frame_set(display.id, display.origin_x, display.origin_y, display.width_pts, display.height_pts, display.scale, rect.x, rect.y, rect.width, rect.height, sharing)
+    }
+    fn frame_hide() -> bool {
+        LetterboxNative.frame_hide()
+    }
+    fn share_start(session: u64, display: sigil_letterbox.DisplayGeom, rect: sigil_letterbox.RectPts, mode: sigil_letterbox.OutputMode) -> bool {
+        LetterboxNative.share_start(session, display.id, display.origin_x, display.origin_y, display.width_pts, display.height_pts, display.scale, rect.x, rect.y, rect.width, rect.height, mode_code(mode))
+    }
+    fn share_update(session: u64, display: sigil_letterbox.DisplayGeom, rect: sigil_letterbox.RectPts) -> bool {
+        LetterboxNative.share_update(session, display.id, display.scale, rect.x, rect.y, rect.width, rect.height)
+    }
+    fn share_stop() -> bool {
+        LetterboxNative.share_stop()
+    }
+    fn poll_event() -> Option<LetterboxEvent> {
+        let buf: Vec<u8> = Vec.filled<u8>(LETTERBOX_MAX_JSON_BYTES, 0u8)
+        let n: i64 = LetterboxNative.poll_event(mut buf)
+        if n <= 0i64 || n.to_u64() > buf.len() {
+            return .None
+        }
+        buf.truncate(n.to_u64())
+        let .Ok(text) = try std.text.from_utf8_slice(buf.view_of()) else { return .None }
+        decode_event_json(text)
+    }
+}
+
+/// Offline no-op layer for fixtures and tests that don't exercise
+/// Letterbox host behavior directly.
+pub layer Letterbox.Unavailable: Letterbox {
+    fn install(_host: u64, _event_kind: u32, _wake_id: u32) -> bool { false }
+    fn teardown() -> bool { false }
+    fn displays() -> Vec<sigil_letterbox.DisplayGeom> { [] }
+    fn permission_granted() -> bool { false }
+    fn request_permission() -> bool { false }
+    fn open_permission_settings() -> bool { false }
+    fn frame_set(_display: sigil_letterbox.DisplayGeom, _rect: sigil_letterbox.RectPts, _sharing: bool) -> bool { false }
+    fn frame_hide() -> bool { false }
+    fn share_start(_session: u64, _display: sigil_letterbox.DisplayGeom, _rect: sigil_letterbox.RectPts, _mode: sigil_letterbox.OutputMode) -> bool { false }
+    fn share_update(_session: u64, _display: sigil_letterbox.DisplayGeom, _rect: sigil_letterbox.RectPts) -> bool { false }
+    fn share_stop() -> bool { false }
+    fn poll_event() -> Option<LetterboxEvent> { .None }
+}
