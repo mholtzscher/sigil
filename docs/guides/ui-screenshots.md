@@ -10,7 +10,7 @@ Fixture scenes are required for public PR evidence: every capture runs with a sy
 
 1. **Add missing scenes**:
    - Launcher scenes: `scene_list()` / `scene_known()` in `app/fixtures/fixture.blood` (shared setup in `app/fixtures/`, plugin-specific setup in `plugins/<name>/runtime/`).
-   - Settings scenes: `settings_scene_list()` / `settings_scene_known()` in `app/fixtures/settings_fixture.blood`.
+   - Settings scenes: `settings_scenes()` in `app/fixtures/settings_fixture.blood`.
 
 2. **Prepare a base-branch worktree** (for existing screens):
    - Find the comparison branch (`gh pr view --json baseRefName -q .baseRefName` for an existing PR, otherwise the target branch).
@@ -33,6 +33,8 @@ Fixture scenes are required for public PR evidence: every capture runs with a sy
    HOME="$home" "$OUT/sigil" --settings-fixture --list-scenes
    HOME="$home" "$OUT/sigil" --settings-fixture --scene NAME --snap "$shots/settings-NAME-WHEN.png"
    ```
+
+   To render a Settings scene in another theme, add `--theme SLUG` to the capture command. For example, `--scene gif-streamer --theme graphite` uses the existing GIF streamer state with the Graphite theme.
 
    The asset copy is required because a bare executable resolves its asset root to `$OUT/assets` next to the binary.
 
